@@ -1,41 +1,48 @@
 ﻿param(
-    [Parameter(Mandatory = $true)]
-    [string] $EngineArchive
+    [string] $Go = 'go.exe'
 )
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root = $PSScriptRoot
 $stage = [IO.Directory]::CreateDirectory((Join-Path $root '.build\portable')).FullName
-$archivePath = (Resolve-Path -LiteralPath $EngineArchive).Path
-# The source archive and manual below correspond to this upstream Windows x64 release.
-$expectedHash = 'F8B38BBC265E8906D0F8549C84CC70653D8D798319DB63790FC57D018216702A'
 $runtimeFiles = @('cfst.exe', 'ip.txt', 'ipv6.txt')
-$inputZip = [IO.Compression.ZipFile]::OpenRead($archivePath)
+$core = Join-Path $root 'core'
+$executable = Join-Path $stage 'cfst.exe'
+$previousOS = $env:GOOS
+$previousArch = $env:GOARCH
+$previousCgo = $env:CGO_ENABLED
 try {
-    foreach ($fileName in $runtimeFiles) {
-        $entry = $inputZip.GetEntry($fileName)
-        if (-not $entry) { throw "Missing file in core archive: $fileName" }
-        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $stage $fileName), $true)
-    }
-} finally { $inputZip.Dispose() }
-if ((Get-FileHash -LiteralPath (Join-Path $stage 'cfst.exe') -Algorithm SHA256).Hash -ne $expectedHash) {
-    throw 'The engine version does not match the packaged upstream source.'
+    $env:GOOS = 'windows'
+    $env:GOARCH = 'amd64'
+    $env:CGO_ENABLED = '0'
+    & $Go -C $core build -mod=readonly -trimpath -buildvcs=false -ldflags '-s -w -X main.version=v2.3.5' -o $executable .
+    if ($LASTEXITCODE -ne 0) { throw 'The Windows engine build failed.' }
+} finally {
+    $env:GOOS = $previousOS
+    $env:GOARCH = $previousArch
+    $env:CGO_ENABLED = $previousCgo
+}
+foreach ($name in @('ip.txt', 'ipv6.txt')) {
+    Copy-Item -LiteralPath (Join-Path $core $name) -Destination (Join-Path $stage $name) -Force
 }
 & (Join-Path $root 'src\build.ps1') -OutputDirectory $stage
 
 $entries = [ordered]@{}
 foreach ($name in (@('CFST-GUI.exe') + $runtimeFiles)) { $entries[$name] = Join-Path $stage $name }
 $entries['使用说明.txt'] = Join-Path $root '使用说明.txt'
-foreach ($name in @('README.md', 'LICENSE', 'package.ps1', 'docs/advanced-settings.png')) {
+foreach ($name in @('README.md', 'LICENSE', 'package.ps1', 'docs/advanced-settings.png', 'docs/regions.png')) {
     $entries[$name] = Join-Path $root $name
 }
 foreach ($file in (Get-ChildItem -LiteralPath (Join-Path $root 'src') -File |
                   Where-Object { $_.Extension -in '.cs','.ico','.manifest','.ps1' } | Sort-Object Name)) {
     $entries['src/' + $file.Name] = $file.FullName
 }
-foreach ($name in @('LICENSE.txt','CloudflareSpeedTest-v2.3.5-source.zip')) {
-    $entries['upstream/' + $name] = Join-Path $root ('upstream\' + $name)
+foreach ($file in (Get-ChildItem -LiteralPath $core -File -Recurse | Sort-Object FullName)) {
+    $relative = $file.FullName.Substring($core.Length + 1).Replace('\', '/')
+    if ($relative -match '^(LICENSE|go\.mod|go\.sum|ip\.txt|ipv6\.txt|main\.go|(task|utils)/[\w-]+\.go)$') {
+        $entries['core/' + $relative] = $file.FullName
+    }
 }
 
 $target = Join-Path $root 'CFST-GUI-Windows-x64.zip'

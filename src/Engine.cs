@@ -9,123 +9,10 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
-using System.Xml;
-using System.Xml.Serialization;
 using Microsoft.VisualBasic.FileIO;
 
 namespace CfstGui
 {
-    public sealed class RunSettings
-    {
-        public const int DefaultMaxLatency = 9999;
-        public const decimal DefaultMaxLossPercent = 100m;
-        public const int DefaultDownloadCount = 10;
-        public const int DefaultConcurrency = 200;
-        public const int DefaultPort = 443;
-
-        public string Source = "IPv4";
-        public string CustomFile = "";
-        public bool LatencyOnly = false;
-        public int MaxLatency = DefaultMaxLatency;
-        public decimal MaxLossPercent = DefaultMaxLossPercent;
-        public int DownloadCount = DefaultDownloadCount;
-        public int Concurrency = DefaultConcurrency;
-        public int Port = DefaultPort;
-        // Initializers also preserve enabled settings when loading older XML without these fields.
-        public bool UseMaxLatency = true;
-        public bool UseMaxLossPercent = true;
-        public bool UseDownloadCount = true;
-        public bool UseConcurrency = true;
-        public bool UsePort = true;
-
-        private const string FileName = "cfst-gui.settings.xml";
-
-        public static RunSettings Load(string baseDir)
-        {
-            string path = Path.Combine(baseDir, FileName);
-            if (File.Exists(path))
-            {
-                try
-                {
-                    XmlReaderSettings options = new XmlReaderSettings();
-                    options.DtdProcessing = DtdProcessing.Prohibit;
-                    options.MaxCharactersInDocument = 65536;
-                    using (XmlReader reader = XmlReader.Create(path, options))
-                    {
-                        RunSettings saved = (RunSettings)new XmlSerializer(typeof(RunSettings)).Deserialize(reader);
-                        saved.ValidateOptions();
-                        return saved;
-                    }
-                }
-                catch (InvalidOperationException) { }
-                catch (ArgumentException) { }
-                catch (IOException) { }
-                catch (XmlException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-            return new RunSettings();
-        }
-
-        public void Save(string baseDir)
-        {
-            ValidateOptions();
-            AtomicFile.Write(Path.Combine(baseDir, FileName), delegate(Stream stream) {
-                new XmlSerializer(typeof(RunSettings)).Serialize(stream, this);
-            });
-        }
-
-        private void ValidateOptions()
-        {
-            if (Source != "IPv4" && Source != "IPv6" && Source != "Custom")
-                throw new ArgumentException("请选择有效的 IP 列表。");
-            if (MaxLatency < 1 || MaxLatency > 9999)
-                throw new ArgumentException("延迟上限必须介于 1 和 9999 毫秒之间。");
-            if (MaxLossPercent < 0m || MaxLossPercent > 100m)
-                throw new ArgumentException("丢包率上限必须介于 0% 和 100% 之间。");
-            if (Concurrency < 1 || Concurrency > 1000)
-                throw new ArgumentException("并发数必须介于 1 和 1000 之间。");
-            if (DownloadCount < 1)
-                throw new ArgumentException("下载测速数量至少为 1。");
-            if (Port < 1 || Port > 65534)
-                throw new ArgumentException("测速端口必须介于 1 和 65534 之间。");
-        }
-
-        internal string InputFile(string baseDir)
-        {
-            if (Source != "Custom")
-                return Path.Combine(baseDir, Source == "IPv6" ? "ipv6.txt" : "ip.txt");
-            if (String.IsNullOrWhiteSpace(CustomFile))
-                throw new ArgumentException("请先选择自定义 IP 列表文件。");
-            return Path.GetFullPath(Path.Combine(baseDir, CustomFile));
-        }
-
-        public void Validate(string baseDir)
-        {
-            ValidateOptions();
-            if (!File.Exists(Path.Combine(baseDir, "cfst.exe")))
-                throw new FileNotFoundException("找不到 cfst.exe，请将整个压缩包解压到同一文件夹。");
-            string input = InputFile(baseDir);
-            if (!File.Exists(input))
-                throw new FileNotFoundException("找不到 IP 列表文件：" + input);
-        }
-
-        internal RunSettings Snapshot() { return (RunSettings)MemberwiseClone(); }
-
-        internal string Arguments(string input, string output)
-        {
-            // Fully qualified Windows file names cannot contain quotes or end in a directory separator.
-            StringBuilder arguments = new StringBuilder();
-            arguments.AppendFormat(CultureInfo.InvariantCulture, "-f \"{0}\" -o \"{1}\" -p 0", input, output);
-            if (UseMaxLatency) arguments.AppendFormat(CultureInfo.InvariantCulture, " -tl {0}", MaxLatency);
-            if (UseMaxLossPercent) arguments.AppendFormat(CultureInfo.InvariantCulture, " -tlr {0}", MaxLossPercent / 100m);
-            if (UseDownloadCount && !LatencyOnly) arguments.AppendFormat(CultureInfo.InvariantCulture, " -dn {0}", DownloadCount);
-            if (UseConcurrency) arguments.AppendFormat(CultureInfo.InvariantCulture, " -n {0}", Concurrency);
-            if (UsePort) arguments.AppendFormat(CultureInfo.InvariantCulture, " -tp {0}", Port);
-            if (LatencyOnly) arguments.Append(" -dd");
-            return arguments.ToString();
-        }
-    }
-
     internal static class AtomicFile
     {
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
@@ -161,43 +48,64 @@ namespace CfstGui
         public decimal Latency { get; set; }
         public decimal? Speed { get; set; }
         public string Region { get; set; }
+        public string DownloadStatus { get; set; }
     }
 
     public static class ResultCsv
     {
-        internal const string EngineHeader = "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码";
+        internal const string EngineHeader = "IP 地址,已发送,已接收,丢包率,平均延迟,下载速度(MB/s),地区码,下载状态";
         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
 
-        internal static List<ResultRow> Read(string path, bool latencyOnly, Func<bool> isCancelled)
+        internal static List<ResultRow> Read(string path, bool checkpoint)
         {
             List<ResultRow> rows = new List<ResultRow>();
-            using (TextFieldParser parser = new TextFieldParser(path, new UTF8Encoding(false, true), true))
+            Dictionary<int, int> positions = checkpoint ? new Dictionary<int, int>() : null;
+            using (TextFieldParser parser = new TextFieldParser(path, new UTF8Encoding(false, !checkpoint), true))
             {
                 parser.SetDelimiters(",");
                 parser.HasFieldsEnclosedInQuotes = true;
                 string[] header = parser.ReadFields();
-                if (header == null || String.Join(",", header) != EngineHeader)
+                string expected = checkpoint ? EngineHeader + ",序号" : EngineHeader;
+                if (header == null || String.Join(",", header) != expected)
                     throw new InvalidDataException("测速结果的表头与随包测速程序的格式不符。");
                 while (!parser.EndOfData)
                 {
-                    if (rows.Count % 256 == 0 && isCancelled()) break;
                     long line = parser.LineNumber;
-                    string[] fields = parser.ReadFields();
+                    string[] fields;
+                    try { fields = parser.ReadFields(); }
+                    catch (MalformedLineException)
+                    {
+                        if (checkpoint && parser.EndOfData) break;
+                        throw;
+                    }
                     IPAddress ip;
-                    int sent, received;
+                    int sent, received, sequence = 0;
                     decimal loss, latency, speed;
-                    if (fields == null || fields.Length != 7 || !IPAddress.TryParse(fields[0], out ip)
+                    if (fields == null || fields.Length != header.Length || !IPAddress.TryParse(fields[0], out ip)
                         || !Int32.TryParse(fields[1], NumberStyles.None, Invariant, out sent)
                         || !Int32.TryParse(fields[2], NumberStyles.None, Invariant, out received)
                         || !Decimal.TryParse(fields[3], NumberStyles.AllowDecimalPoint, Invariant, out loss)
                         || !Decimal.TryParse(fields[4], NumberStyles.AllowDecimalPoint, Invariant, out latency)
                         || !Decimal.TryParse(fields[5], NumberStyles.AllowDecimalPoint, Invariant, out speed)
-                        || loss > 1m || received > sent)
+                        || loss > 1m || received > sent
+                        || (checkpoint && !Int32.TryParse(fields[8], NumberStyles.None, Invariant, out sequence)))
+                    {
+                        if (checkpoint && parser.EndOfData) break;
                         throw new InvalidDataException("测速结果第 " + line + " 行数据不完整或格式错误。");
-                    rows.Add(new ResultRow {
+                    }
+                    ResultRow row = new ResultRow {
                         IP = fields[0], Sent = sent, Received = received, LossPercent = loss * 100m,
-                        Latency = latency, Speed = latencyOnly ? (decimal?)null : speed, Region = fields[6]
-                    });
+                        Latency = latency, Speed = fields[7] == "已完成" ? speed : (decimal?)null,
+                        Region = fields[6], DownloadStatus = fields[7]
+                    };
+                    int previous;
+                    if (checkpoint && positions.TryGetValue(sequence, out previous))
+                        rows[previous] = row;
+                    else
+                    {
+                        if (checkpoint) positions.Add(sequence, rows.Count);
+                        rows.Add(row);
+                    }
                 }
             }
             return rows;
@@ -205,16 +113,23 @@ namespace CfstGui
 
         public static void Export(string path, IEnumerable<ResultRow> rows)
         {
+            Write(path, rows, false);
+        }
+
+        internal static void Write(string path, IEnumerable<ResultRow> rows, bool raw)
+        {
             AtomicFile.Write(path, delegate(Stream stream) {
                 using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(true)))
                 {
-                    writer.WriteLine("IP 地址,已发送,已接收,丢包率,平均延迟(ms),下载速度(MB/s),地区码");
+                    writer.WriteLine(raw ? EngineHeader : "IP 地址,已发送,已接收,丢包率,平均延迟(ms),下载速度(MB/s),地区码,下载状态");
                     foreach (ResultRow row in rows)
                     {
+                        string loss = raw ? (row.LossPercent / 100m).ToString("0.00", Invariant)
+                            : row.LossPercent.ToString("0.##", Invariant) + "%";
+                        string speed = row.Speed.HasValue ? row.Speed.Value.ToString("0.00", Invariant) : (raw ? "0.00" : "");
                         writer.WriteLine(String.Join(",", new string[] {
                             CsvText(row.IP), row.Sent.ToString(Invariant), row.Received.ToString(Invariant),
-                            row.LossPercent.ToString("0.##", Invariant) + "%", row.Latency.ToString("0.00", Invariant),
-                            row.Speed.HasValue ? row.Speed.Value.ToString("0.00", Invariant) : "未测试", CsvText(row.Region)
+                            loss, row.Latency.ToString("0.00", Invariant), speed, CsvText(row.Region), CsvText(row.DownloadStatus)
                         }));
                     }
                 }
@@ -234,8 +149,8 @@ namespace CfstGui
     {
         public string Stage;
         public string Detail;
-        public int Current;
-        public int Total;
+        public long Current;
+        public long Total;
     }
 
     public sealed class RunOutcome
@@ -243,6 +158,7 @@ namespace CfstGui
         public bool Cancelled;
         public string Error;
         public string CsvPath;
+        public string Notice;
         public List<ResultRow> Rows = new List<ResultRow>();
     }
 
@@ -254,67 +170,49 @@ namespace CfstGui
         private static readonly Regex Counter = new Regex(@"(?<!\d)(\d+)\s*/\s*(\d+)\s*\[", RegexOptions.Compiled);
         private static readonly Regex Available = new Regex(@"可用\s*[:：]\s*(\d+)", RegexOptions.Compiled);
         private readonly Action<RunProgress> notify;
+        private readonly Action<string> log;
         private int phase;
-        private int lastCount = -1;
+        private long lastCount = -1;
         internal string Diagnostic;
 
-        internal EngineOutput(Action<RunProgress> notify) { this.notify = notify; }
-
-        internal void ReadStderr(StreamReader reader)
+        internal EngineOutput(Action<RunProgress> notify, Action<string> log)
         {
-            // When redirected on Windows pb v3 writes snapshots consecutively, with no CR or LF.
-            // Keep the last incomplete frame across reads, including partial UTF-8 and counters.
-            char[] buffer = new char[2048];
-            char[] newlines = new char[] { '\r', '\n' };
-            string pending = "";
-            int read;
-            while ((read = reader.Read(buffer, 0, buffer.Length)) > 0)
-            {
-                pending += new string(buffer, 0, read);
-                while (pending.Length > 0)
-                {
-                    int boundary = pending.IndexOfAny(newlines);
-                    Match first = Counter.Match(pending);
-                    if (first.Success)
-                    {
-                        Match next = first.NextMatch();
-                        if (next.Success && (boundary < 0 || next.Index < boundary)) boundary = next.Index;
-                    }
-                    if (boundary < 0)
-                    {
-                        if (pending.Length <= 65536) break;
-                        boundary = pending.Length; // bound memory even on unexpected diagnostic output
-                    }
-                    Accept(pending.Substring(0, boundary));
-                    pending = pending.Substring(boundary).TrimStart('\r', '\n');
-                }
-            }
-            Accept(pending);
+            this.notify = notify;
+            this.log = log;
         }
 
         internal void Accept(string raw)
         {
             if (String.IsNullOrWhiteSpace(raw)) return;
             string text = Escape.Replace(raw, "").Trim();
+            if (text.StartsWith("[调试]") || text.StartsWith("[提示]") || text.StartsWith("[信息]"))
+            {
+                log(text);
+                return;
+            }
             Match counter = Counter.Match(text);
-            int nextPhase, current = 0, total = 0;
+            int nextPhase;
+            long current = 0, total = 0;
             string detail;
             if (counter.Success)
             {
-                if (!Int32.TryParse(counter.Groups[1].Value, out current) ||
-                    !Int32.TryParse(counter.Groups[2].Value, out total)) return;
+                if (!Int64.TryParse(counter.Groups[1].Value, out current) ||
+                    !Int64.TryParse(counter.Groups[2].Value, out total)) return;
                 nextPhase = text.Contains("可用") ? 1 : 2;
                 detail = (nextPhase == 1 ? "已测地址 " : "已测下载 ") + current + " / " + total;
                 Match available = Available.Match(text);
                 if (available.Success) detail += "　可用 " + available.Groups[1].Value;
+                int qualified = text.IndexOf("达标", StringComparison.Ordinal);
+                if (qualified >= 0) detail += "　" + text.Substring(qualified);
             }
             else if (text.Contains("开始延迟测速")) { nextPhase = 1; detail = "正在连接候选地址"; }
             else if (text.Contains("开始下载测速")) { nextPhase = 2; detail = "正在测量候选地址的下载速度"; }
             else
             {
-                if (!text.StartsWith("#") && !text.Contains("跳过下载测速"))
+                if (!text.StartsWith("#") && !text.StartsWith("[GUI]"))
                 {
                     lock (this) Diagnostic = text.Length > 600 ? text.Substring(0, 600) : text;
+                    log(text);
                 }
                 return;
             }
@@ -336,6 +234,8 @@ namespace CfstGui
         private readonly object gate = new object();
         private bool busy, cancelled, disposed;
         private Process running;
+        private Timer stopTimer;
+        public string LogPath { get; private set; }
         public event Action<RunProgress> Progress;
         public event Action<RunOutcome> Finished;
 
@@ -350,6 +250,7 @@ namespace CfstGui
                 if (disposed) throw new ObjectDisposedException("TestRunner");
                 if (busy) throw new InvalidOperationException("当前测速仍在运行。");
                 cancelled = false;
+                LogPath = null;
                 busy = true;
                 ThreadPool.QueueUserWorkItem(delegate { Run(options); });
             }
@@ -359,9 +260,23 @@ namespace CfstGui
         {
             lock (gate)
             {
-                if (!busy) return;
+                if (!busy || cancelled) return;
                 cancelled = true;
-                Terminate(running);
+                if (running == null) return;
+                try
+                {
+                    running.StandardInput.WriteLine("stop");
+                    running.StandardInput.Flush();
+                }
+                catch (IOException) { } // Exited after finishing its last measurement.
+                catch (InvalidOperationException) { }
+                Process current = running;
+                stopTimer = new Timer(delegate {
+                    lock (gate)
+                    {
+                        if (running == current) Terminate(current);
+                    }
+                }, null, 8000, Timeout.Infinite);
             }
         }
 
@@ -371,14 +286,7 @@ namespace CfstGui
             {
                 disposed = true;
                 Stop();
-                // Let the worker release the process and its temporary files before the UI exits.
-                // Release the lock while waiting, and avoid blocking shutdown on stalled file I/O.
-                Stopwatch wait = Stopwatch.StartNew();
-                while (busy)
-                {
-                    int remaining = 3000 - (int)wait.ElapsedMilliseconds;
-                    if (remaining <= 0 || !Monitor.Wait(gate, remaining)) break;
-                }
+                while (busy) Monitor.Wait(gate);
             }
         }
 
@@ -411,20 +319,76 @@ namespace CfstGui
             if (!nonempty) throw new InvalidDataException("IP 列表为空，请添加 IP 地址或 CIDR 网段，每行一条。");
         }
 
+        private static string SaveResults(string pending, string destination)
+        {
+            string folder = Path.GetDirectoryName(destination);
+            Directory.CreateDirectory(folder);
+            string name = Path.GetFileNameWithoutExtension(destination);
+            // Rename in the target directory so simultaneous runs never replace one another.
+            string temp = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                File.Copy(pending, temp);
+                for (int suffix = 0; ; suffix++)
+                {
+                    string target = suffix == 0 ? destination : Path.Combine(folder, name + "-" + suffix + ".csv");
+                    try { File.Move(temp, target); return target; }
+                    catch (IOException) { if (!File.Exists(target)) throw; }
+                }
+            }
+            finally { AtomicFile.TryDelete(temp); }
+        }
+
+        private void FinishResults(RunSettings options, RunOutcome outcome, string pending, string target)
+        {
+            string checkpoint = pending + ".checkpoint";
+            if (File.Exists(pending))
+                outcome.Rows = ResultCsv.Read(pending, false);
+            else if (File.Exists(checkpoint))
+            {
+                outcome.Rows = ResultCsv.Read(checkpoint, true);
+                if (outcome.Rows.Count == 0) return;
+                ResultCsv.Write(pending, outcome.Rows, true);
+                outcome.Cancelled = true;
+                outcome.Notice = "已从中断记录恢复本次结果。";
+            }
+            else if (outcome.Cancelled) return;
+            else throw new InvalidDataException("测速内核没有生成结果文件，请使用随包的 cfst.exe。");
+
+            // A user can still interrupt while a large completed CSV is being read.
+            outcome.Cancelled |= IsCancelled();
+            if (outcome.Cancelled && outcome.Rows.Count == 0) return;
+            if (!options.AutoSave && !outcome.Cancelled) return;
+            string suffix = outcome.Cancelled ? "-中断.csv" : ".csv";
+            string fallback = pending.Substring(0, pending.Length - ".partial".Length) + suffix;
+            if (target != null)
+            {
+                if (outcome.Cancelled) target = Path.ChangeExtension(target, null) + suffix;
+                try { outcome.CsvPath = SaveResults(pending, target); return; }
+                catch (Exception ex)
+                {
+                    outcome.Notice = "指定位置无法写入，结果已另存至 results 文件夹。" + ex.Message;
+                }
+            }
+            File.Move(pending, fallback);
+            outcome.CsvPath = fallback;
+        }
+
         private void Run(RunSettings options)
         {
             RunOutcome outcome = new RunOutcome();
-            string inputCopy = null, pending = null, final = null;
+            string inputCopy = null, pending = null;
             Process child = null;
+            StreamWriter debug = null;
             bool started = false;
+            bool keepRecovery = false;
             try
             {
                 string dir = Path.Combine(baseDir, "results");
                 Directory.CreateDirectory(dir);
                 string id = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture)
                     + "-" + Guid.NewGuid().ToString("N").Substring(0, 12);
-                final = Path.Combine(dir, id + ".csv");
-                pending = final + ".partial";
+                pending = Path.Combine(dir, id + ".partial");
                 string input = options.InputFile(baseDir);
                 if (options.Source == "Custom")
                 {
@@ -432,9 +396,29 @@ namespace CfstGui
                     CopyInput(input, inputCopy);
                     input = inputCopy;
                 }
+                else if (options.Source == "Inline" && options.InlineText.Length > 20000)
+                {
+                    inputCopy = Path.Combine(dir, id + ".input.tmp");
+                    File.WriteAllText(inputCopy, options.InlineAddresses().Replace(',', '\n'), new UTF8Encoding(false));
+                    input = inputCopy;
+                }
+                if (options.Debug)
+                {
+                    LogPath = Path.Combine(dir, id + ".log");
+                    debug = new StreamWriter(LogPath, false, new UTF8Encoding(true));
+                    debug.AutoFlush = true;
+                    debug.WriteLine("本次测速调试日志  " + DateTime.Now);
+                }
                 EngineOutput output = new EngineOutput(delegate(RunProgress progress) {
                     Action<RunProgress> handler = Progress;
                     if (handler != null && !IsCancelled()) handler(progress);
+                }, delegate(string message) {
+                    if (debug == null) return;
+                    lock (debug)
+                    {
+                        try { debug.WriteLine(message); }
+                        catch (IOException) { outcome.Notice = "调试日志写入失败，请检查磁盘空间。"; }
+                    }
                 });
                 child = new Process();
                 child.StartInfo = new ProcessStartInfo {
@@ -444,6 +428,7 @@ namespace CfstGui
                     StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
                 };
                 child.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { output.Accept(e.Data); };
+                child.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { output.Accept(e.Data); };
                 lock (gate)
                 {
                     if (cancelled) return;
@@ -451,41 +436,61 @@ namespace CfstGui
                     started = true;
                     running = child;
                 }
-                child.StandardInput.Close();
                 child.BeginOutputReadLine();
-                output.ReadStderr(child.StandardError);
+                child.BeginErrorReadLine();
                 child.WaitForExit();
-                if (IsCancelled()) return;
-                if (child.ExitCode != 0)
+                lock (gate)
+                {
+                    running = null;
+                    outcome.Cancelled = cancelled;
+                }
+                if (child.ExitCode != 0 && !outcome.Cancelled)
                 {
                     string diagnostic = output.Diagnostic;
                     if (diagnostic != null && diagnostic.Contains("ParseCIDR"))
                         diagnostic = "IP 列表含有无效的地址或 CIDR 网段。\r\n" + diagnostic;
-                    throw new InvalidOperationException("测速程序退出，代码 " + child.ExitCode +
-                        (String.IsNullOrEmpty(diagnostic) ? "。" : "。\r\n" + diagnostic));
+                    outcome.Error = "测速程序退出，代码 " + child.ExitCode +
+                        (String.IsNullOrEmpty(diagnostic) ? "。" : "。\r\n" + diagnostic);
+                    if (!File.Exists(pending + ".checkpoint")) return;
                 }
-                if (File.Exists(pending))
-                    outcome.Rows = ResultCsv.Read(pending, options.LatencyOnly, IsCancelled);
-                else // The upstream executable produces no CSV when zero addresses qualify.
-                    File.WriteAllText(pending, ResultCsv.EngineHeader + "\r\n", new UTF8Encoding(false));
+                keepRecovery = true;
+                FinishResults(options, outcome, pending, options.CustomOutputFile(baseDir));
+                keepRecovery = false;
+                if (outcome.Rows.Count > 0 && outcome.Error != null)
+                {
+                    outcome.Notice = "内核提前退出，已保存可恢复的结果。" + outcome.Error;
+                    outcome.Error = null;
+                }
             }
-            catch (Exception ex) { outcome.Error = ex.Message; }
+            catch (Exception ex)
+            {
+                outcome.Error = ex.Message;
+                if (keepRecovery) outcome.Error += " 可用的原始记录保留在 results 文件夹。";
+            }
             finally
             {
                 Action<RunOutcome> handler;
                 lock (gate)
                 {
+                    if (stopTimer != null) { stopTimer.Dispose(); stopTimer = null; }
                     if (started) Terminate(child);
                     running = null;
                     if (child != null) child.Dispose();
-                    if (cancelled) outcome = new RunOutcome { Cancelled = true };
-                    if (!cancelled && outcome.Error == null)
+                    if (debug != null)
                     {
-                        try { File.Move(pending, final); outcome.CsvPath = final; }
-                        catch (Exception ex) { outcome = new RunOutcome { Error = "未能保存本次测速结果：" + ex.Message }; }
+                        try { debug.Dispose(); } catch (IOException) { outcome.Notice = "调试日志写入失败。"; }
                     }
+                    if (!started && cancelled) outcome.Cancelled = true;
                     AtomicFile.TryDelete(inputCopy);
-                    AtomicFile.TryDelete(pending);
+                    if (pending != null)
+                    {
+                        AtomicFile.TryDelete(pending + ".writing");
+                        if (!keepRecovery)
+                        {
+                            AtomicFile.TryDelete(pending);
+                            AtomicFile.TryDelete(pending + ".checkpoint");
+                        }
+                    }
                     busy = false;
                     Monitor.PulseAll(gate);
                     handler = disposed ? null : Finished;

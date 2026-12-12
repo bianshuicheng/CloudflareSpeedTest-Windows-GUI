@@ -140,6 +140,10 @@ namespace CfstGui
         private readonly string baseDir = AppDomain.CurrentDomain.BaseDirectory;
         private readonly ComboBox sourceBox = new ComboBox(), modeBox = new ComboBox();
         private readonly TextBox customPath = new TextBox();
+        private readonly TextBox inlineText = new TextBox();
+        private readonly Button regionsButton = Theme.Button("地区筛选…", "regionsButton", false);
+        private readonly Button logButton = Theme.Button("查看日志", "logButton", false);
+        private readonly LinkLabel showAll = new LinkLabel();
         private readonly Button browseButton = Theme.Button("浏览…", "browseButton", false);
         private readonly Button advancedButton = Theme.Button("高级设置…", "advancedButton", false);
         private readonly Button startButton = Theme.Button("开始测速", "startButton", true);
@@ -162,6 +166,8 @@ namespace CfstGui
         private RunProgress pendingProgress;
         private List<ResultRow> rows = new List<ResultRow>();
         private string resultPath;
+        private string logPath;
+        private bool closeAfterSave;
         private bool stopping, closing, sortedAscending, applyingSettings;
         private int sortedColumn = -1;
 
@@ -174,7 +180,7 @@ namespace CfstGui
             AutoScaleDimensions = new SizeF(96, 96);
             AutoScaleMode = AutoScaleMode.Dpi;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(1072, 630);
+            ClientSize = new Size(1100, 664);
             MinimumSize = new Size(792, 520);
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (ArgumentException) { }
             try { options = RunSettings.Load(baseDir); } catch (Exception) { options = new RunSettings(); }
@@ -183,7 +189,7 @@ namespace CfstGui
             Theme.Width(window, -1); Theme.Height(window, 76); Theme.Height(window, -1);
             window.Controls.Add(BuildHeader(), 0, 0);
             TableLayoutPanel body = Theme.Layout(3, 1);
-            body.Padding = new Padding(18); Theme.Width(body, 228); Theme.Width(body, 14); Theme.Width(body, -1); Theme.Height(body, -1);
+            body.Padding = new Padding(18); Theme.Width(body, 250); Theme.Width(body, 14); Theme.Width(body, -1); Theme.Height(body, -1);
             body.Controls.Add(BuildConfig(), 0, 0);
             TableLayoutPanel right = Theme.Layout(1, 3);
             Theme.Width(right, -1); Theme.Height(right, 132); Theme.Height(right, 14); Theme.Height(right, -1);
@@ -191,32 +197,44 @@ namespace CfstGui
             body.Controls.Add(right, 2, 0); window.Controls.Add(body, 0, 1); Controls.Add(window);
             ApplySettings();
             startButton.Click += delegate { if (activeRunner == null) StartRun(); else StopRun(); };
-            advancedButton.Click += delegate { EditSettings(); };
+            advancedButton.Click += delegate { EditSettings(false); };
+            regionsButton.Click += delegate { EditSettings(true); };
+            logButton.Click += delegate { ShowLog(); };
             uiTimer.Interval = 150; uiTimer.Tick += delegate { UpdateLiveStatus(); };
             ResumeLayout(true);
         }
 
         private Control BuildHeader()
         {
-            TableLayoutPanel head = Theme.Layout(4, 1);
+            TableLayoutPanel head = Theme.Layout(6, 1);
             head.BackColor = Theme.Dark; head.Padding = new Padding(16, 0, 22, 0);
-            Theme.Width(head, 46); Theme.Width(head, 10); Theme.Width(head, -1); Theme.Width(head, 72); Theme.Height(head, -1);
+            Theme.Width(head, 46); Theme.Width(head, 10); Theme.Width(head, -1);
+            Theme.Width(head, 114); Theme.Width(head, 10); Theme.Width(head, 72); Theme.Height(head, -1);
             head.Controls.Add(new GaugeMark(), 0, 0);
             Label title = Theme.Label("Cloudflare 测速", 19, true); title.ForeColor = Color.White;
             head.Controls.Add(title, 2, 0);
+            Button help = Theme.Button("帮助与版本", "helpButton", false);
             Button about = Theme.Button("关于", "aboutButton", false);
-            about.Margin = new Padding(0, 22, 0, 22); about.BackColor = Theme.Dark; about.ForeColor = Color.White;
-            about.FlatAppearance.BorderColor = Color.FromArgb(80, 111, 102);
-            about.FlatAppearance.MouseOverBackColor = Color.FromArgb(42, 78, 68);
+            foreach (Button item in new[] { help, about })
+            {
+                item.Margin = new Padding(0, 22, 0, 22);
+                item.BackColor = Theme.Dark;
+                item.ForeColor = Color.White;
+                item.FlatAppearance.BorderColor = Color.FromArgb(80, 111, 102);
+                item.FlatAppearance.MouseOverBackColor = Color.FromArgb(42, 78, 68);
+            }
+            help.Click += delegate { using (InformationWindow dialog = new InformationWindow(null)) dialog.ShowDialog(this); };
+            head.Controls.Add(help, 3, 0);
             about.Click += delegate { MessageBox.Show(this,
-                "Cloudflare 测速 · Windows 图形版 1.1.0\r\n\r\n" +
+                "Cloudflare 测速 · Windows 图形版 1.2.0\r\n\r\n" +
                 "感谢 XIU2 开源 CloudflareSpeedTest，提供本软件的测速能力。\r\n" +
+                "随包内核基于 v2.3.5 修改，支持中断保存与下载状态记录。\r\n" +
                 "制作这个图形界面，是为了让 Windows 用户方便地设置参数、查看进度和使用结果。\r\n\r\n" +
                 "原作者项目\r\nhttps://github.com/XIU2/CloudflareSpeedTest\r\n\r\n" +
                 "图形版项目\r\nhttps://github.com/bianshuicheng/CloudflareSpeedTest-Windows-GUI\r\n\r\n" +
                 "GPL-3.0 · 许可证与源码随包提供",
                 "关于", MessageBoxButtons.OK, MessageBoxIcon.Information); };
-            head.Controls.Add(about, 3, 0); return head;
+            head.Controls.Add(about, 5, 0); return head;
         }
 
         private static void SetupCombo(ComboBox box, string name, params string[] items)
@@ -227,28 +245,47 @@ namespace CfstGui
 
         private Control BuildConfig()
         {
-            configLayout = Theme.Layout(1, 11); Theme.Width(configLayout, -1);
-            foreach (int height in new int[] { 42, 28, 38, 0, 28, 42, 40, 24, 36, 55, -1 }) Theme.Height(configLayout, height);
+            configLayout = Theme.Layout(1, 13); Theme.Width(configLayout, -1);
+            foreach (int height in new int[] { 42, 28, 38, 0, 28, 42, 40, 24, 36, 76, 36, 0, -1 }) Theme.Height(configLayout, height);
             configLayout.Controls.Add(Theme.Label("测速设置", 13, true), 0, 0);
             Label sourceLabel = Theme.Label("地址列表", 9, true);
             configLayout.Controls.Add(sourceLabel, 0, 1);
-            SetupCombo(sourceBox, "sourceBox", "IPv4（内置）", "IPv6（内置）", "自定义文件");
+            SetupCombo(sourceBox, "sourceBox", "IPv4（内置）", "IPv6（内置）", "自定义文件", "直接输入 IP 或网段");
             sourceBox.AccessibleName = "地址列表"; configLayout.Controls.Add(sourceBox, 0, 2);
             fileRow = Theme.Layout(2, 1); Theme.Width(fileRow, -1); Theme.Width(fileRow, 60); Theme.Height(fileRow, -1);
             customPath.Name = "customPath"; customPath.AccessibleName = "自定义 IP 列表路径";
             customPath.Dock = DockStyle.Fill; customPath.Margin = new Padding(0, 2, 4, 0);
             fileRow.Controls.Add(customPath, 0, 0); browseButton.Margin = new Padding(0, 0, 0, 6); fileRow.Controls.Add(browseButton, 1, 0);
-            browseButton.Click += delegate { BrowseFile(); }; configLayout.Controls.Add(fileRow, 0, 3);
+            browseButton.Click += delegate { BrowseFile(); };
+            Panel addressInput = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
+            configLayout.Controls.Add(addressInput, 0, 3);
+            addressInput.Controls.Add(fileRow);
+            inlineText.Name = "inlineText"; inlineText.AccessibleName = "IP 或网段，每行一个或用逗号分隔";
+            inlineText.Dock = DockStyle.Fill; inlineText.Multiline = true; inlineText.ScrollBars = ScrollBars.Vertical;
+            inlineText.MaxLength = 1000000; inlineText.Margin = new Padding(0, 0, 0, 6);
+            tips.SetToolTip(inlineText, "可粘贴多个 IPv4、IPv6 或 CIDR 网段，每行一个或用逗号分隔。");
+            addressInput.Controls.Add(inlineText);
             configLayout.Controls.Add(Theme.Label("测速模式", 9, true), 0, 4);
             SetupCombo(modeBox, "modeBox", "延迟与下载测速", "仅测延迟"); modeBox.AccessibleName = "测速模式";
             configLayout.Controls.Add(modeBox, 0, 5);
             configLayout.Controls.Add(startButton, 0, 6);
             Panel divider = new Panel { Dock = DockStyle.Bottom, Margin = new Padding(0, 0, 0, 6), Height = 1, BackColor = Theme.Line };
-            configLayout.Controls.Add(divider, 0, 7); configLayout.Controls.Add(advancedButton, 0, 8);
-            limits.ForeColor = Theme.Muted; limits.AutoEllipsis = false; configLayout.Controls.Add(limits, 0, 9);
+            configLayout.Controls.Add(divider, 0, 7);
+            TableLayoutPanel settingsRow = Theme.Layout(3, 1);
+            settingsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            Theme.Width(settingsRow, 6);
+            settingsRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            Theme.Height(settingsRow, -1);
+            settingsRow.Controls.Add(advancedButton, 0, 0);
+            settingsRow.Controls.Add(regionsButton, 2, 0);
+            configLayout.Controls.Add(settingsRow, 0, 8);
+            limits.ForeColor = Theme.Muted; configLayout.Controls.Add(limits, 0, 9);
+            logButton.Enabled = false; configLayout.Controls.Add(logButton, 0, 10);
+            tips.SetToolTip(logButton, "在高级设置的“输出与调试”中开启调试日志。");
             sourceBox.SelectedIndexChanged += delegate { if (!applyingSettings) { ReadControls(); SyncSource(); } };
             modeBox.SelectedIndexChanged += delegate { if (!applyingSettings) { ReadControls(); ShowLimits(); } };
             customPath.TextChanged += delegate { if (!applyingSettings) options.CustomFile = customPath.Text; };
+            inlineText.TextChanged += delegate { if (!applyingSettings) options.InlineText = inlineText.Text; };
             Panel scroll = new Panel { AutoScroll = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
             configLayout.Dock = DockStyle.Top;
             scroll.Controls.Add(configLayout);
@@ -276,10 +313,14 @@ namespace CfstGui
         {
             TableLayoutPanel content = Theme.Layout(1, 3); Theme.Width(content, -1);
             Theme.Height(content, 54); Theme.Height(content, -1); Theme.Height(content, 34);
-            TableLayoutPanel toolbar = Theme.Layout(4, 1); Theme.Height(toolbar, -1);
-            Theme.Width(toolbar, -1); Theme.Width(toolbar, 72); Theme.Width(toolbar, 6); Theme.Width(toolbar, 84);
+            TableLayoutPanel toolbar = Theme.Layout(5, 1); Theme.Height(toolbar, -1);
+            Theme.Width(toolbar, -1); Theme.Width(toolbar, 86); Theme.Width(toolbar, 76); Theme.Width(toolbar, 6); Theme.Width(toolbar, 90);
             toolbar.Padding = new Padding(13, 10, 12, 10);
-            toolbar.Controls.Add(resultTitle, 0, 0); toolbar.Controls.Add(copyButton, 1, 0); toolbar.Controls.Add(exportButton, 3, 0);
+            showAll.Name = "showAll"; showAll.Text = "显示全部"; showAll.Dock = DockStyle.Fill;
+            showAll.TextAlign = ContentAlignment.MiddleCenter; showAll.LinkColor = Theme.Accent; showAll.Visible = false;
+            showAll.LinkClicked += delegate { DisplayRows(rows.Count); };
+            toolbar.Controls.Add(resultTitle, 0, 0); toolbar.Controls.Add(showAll, 1, 0);
+            toolbar.Controls.Add(copyButton, 2, 0); toolbar.Controls.Add(exportButton, 4, 0);
             copyButton.Enabled = exportButton.Enabled = false;
             copyButton.Click += delegate { CopySelected(); }; exportButton.Click += delegate { ExportCsv(); };
             content.Controls.Add(toolbar, 0, 0);
@@ -310,15 +351,25 @@ namespace CfstGui
             resultGrid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(249, 251, 250);
             resultGrid.GridColor = Theme.Line; resultGrid.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal; resultGrid.RowTemplate.Height = 32;
             resultGrid.ClipboardCopyMode = DataGridViewClipboardCopyMode.Disable;
-            AddColumn("IP 地址", 155, 108, typeof(string)); AddColumn("延迟 (ms)", 87, 76, typeof(decimal));
-            AddColumn("丢包 (%)", 77, 69, typeof(decimal)); AddColumn("下载 (MB/s)", 105, 90, typeof(decimal)); AddColumn("地区码", 65, 54, typeof(string));
+            AddColumn("IP 地址", 167, 125, typeof(string)); AddColumn("延迟 (ms)", 87, 82, typeof(decimal));
+            AddColumn("丢包 (%)", 77, 75, typeof(decimal)); AddColumn("下载 (MB/s)", 105, 97, typeof(decimal));
+            AddColumn("地区码", 65, 65, typeof(string));
+            AddColumn("已发送", 59, 62, typeof(int)); AddColumn("已接收", 59, 62, typeof(int));
             resultGrid.Columns[3].DefaultCellStyle.NullValue = "未测试";
-            resultGrid.Columns[3].ToolTipText = "仅对设置数量的候选 IP 测下载。0.00 可能表示未参与下载测试，或本次未测得速度。";
+            resultGrid.Columns[3].ToolTipText = "只有完成下载测试后才显示速度。点击列标题按速度排序。";
+            resultGrid.CellFormatting += delegate(object sender, DataGridViewCellFormattingEventArgs e) {
+                if (e.ColumnIndex == 3 && e.RowIndex >= 0 && e.RowIndex < rows.Count && !rows[e.RowIndex].Speed.HasValue)
+                {
+                    e.Value = rows[e.RowIndex].DownloadStatus;
+                    e.FormattingApplied = true;
+                }
+            };
             resultGrid.CellValueNeeded += delegate(object sender, DataGridViewCellValueEventArgs e) {
                 if (e.RowIndex < 0 || e.RowIndex >= rows.Count) return;
                 ResultRow row = rows[e.RowIndex];
                 switch (e.ColumnIndex) { case 0: e.Value = row.IP; break; case 1: e.Value = row.Latency; break;
-                    case 2: e.Value = row.LossPercent; break; case 3: e.Value = row.Speed; break; case 4: e.Value = row.Region; break; }
+                    case 2: e.Value = row.LossPercent; break; case 3: e.Value = row.Speed; break; case 4: e.Value = row.Region; break;
+                    case 5: e.Value = row.Sent; break; case 6: e.Value = row.Received; break; }
             };
             resultGrid.ColumnHeaderMouseClick += delegate(object sender, DataGridViewCellMouseEventArgs e) { if (e.Button == MouseButtons.Left) SortRows(e.ColumnIndex); };
             resultGrid.SelectionChanged += delegate { copyButton.Enabled = rows.Count > 0 && resultGrid.CurrentCell != null; };
@@ -340,36 +391,46 @@ namespace CfstGui
         private void ApplySettings()
         {
             applyingSettings = true;
-            sourceBox.SelectedIndex = options.Source == "Custom" ? 2 : options.Source == "IPv6" ? 1 : 0;
+            sourceBox.SelectedIndex = Array.IndexOf(new[] { "IPv4", "IPv6", "Custom", "Inline" }, options.Source);
             modeBox.SelectedIndex = options.LatencyOnly ? 1 : 0; customPath.Text = options.CustomFile ?? "";
+            inlineText.Text = options.InlineText ?? "";
             applyingSettings = false; SyncSource(); ShowLimits();
         }
 
         private void ReadControls()
         {
-            options.Source = sourceBox.SelectedIndex == 2 ? "Custom" : sourceBox.SelectedIndex == 1 ? "IPv6" : "IPv4";
+            options.Source = new[] { "IPv4", "IPv6", "Custom", "Inline" }[Math.Max(0, sourceBox.SelectedIndex)];
             options.CustomFile = customPath.Text.Trim(); options.LatencyOnly = modeBox.SelectedIndex == 1;
+            options.InlineText = inlineText.Text.Trim();
         }
 
         private void SyncSource()
         {
             bool custom = sourceBox.SelectedIndex == 2;
+            bool inline = sourceBox.SelectedIndex == 3;
             fileRow.Visible = custom;
+            inlineText.Visible = inline;
             // The standard ComboBox scales with the current system font and DPI.
-            configLayout.RowStyles[3].Height = custom ? Math.Max(33, sourceBox.PreferredHeight + 9) : 0;
+            configLayout.RowStyles[3].Height = inline ? 4 * sourceBox.PreferredHeight : custom ? Math.Max(33, sourceBox.PreferredHeight + 9) : 0;
             float contentHeight = 0;
             foreach (RowStyle style in configLayout.RowStyles)
                 if (style.SizeType == SizeType.Absolute) contentHeight += style.Height;
             configLayout.Height = (int)Math.Ceiling(contentHeight);
-            if (statusTitle.Text == "准备就绪") SetDetail(custom ? "选择或输入 IP 列表文件的路径" : "使用随包的 " + options.Source + " 地址列表");
+            if (statusTitle.Text == "准备就绪")
+                SetDetail(inline ? "输入 IP 或网段，每行一个或用逗号分隔。" : custom ? "选择或输入 IP 列表文件的路径" : "使用随包的 " + options.Source + " 地址列表");
+            ShowLimits();
         }
 
         private void ShowLimits()
         {
-            limits.Text = String.Format("并发 {0}　·　端口 {1}\r\n延迟上限 {2} ms",
-                options.UseConcurrency ? options.Concurrency : RunSettings.DefaultConcurrency,
+            string region = options.Httping && options.UseRegions ? options.Regions : "全部地区";
+            limits.Text = String.Format("{0}　·　端口 {1}　·　并发 {2}\r\n延迟 {3} – {4} ms\r\n{5}",
+                options.Httping ? "HTTP" : "TCP",
                 options.UsePort ? options.Port : RunSettings.DefaultPort,
-                options.UseMaxLatency ? options.MaxLatency : RunSettings.DefaultMaxLatency);
+                options.UseConcurrency ? options.Concurrency : RunSettings.DefaultConcurrency,
+                options.UseMinLatency ? options.MinLatency : 0,
+                options.UseMaxLatency ? options.MaxLatency : RunSettings.DefaultMaxLatency, region);
+            tips.SetToolTip(limits, limits.Text);
         }
 
         private void BrowseFile()
@@ -379,10 +440,19 @@ namespace CfstGui
                 if (dialog.ShowDialog(this) == DialogResult.OK) customPath.Text = dialog.FileName;
         }
 
-        private void EditSettings()
+        private void EditSettings(bool regions)
         {
             using (AdvancedWindow dialog = new AdvancedWindow(options))
+            {
+                if (regions) dialog.SelectRegionsTab();
                 if (dialog.ShowDialog(this) == DialogResult.OK) { dialog.CopyTo(options); ShowLimits(); SaveOptions(); }
+            }
+        }
+
+        private void ShowLog()
+        {
+            if (String.IsNullOrEmpty(logPath)) return;
+            using (InformationWindow dialog = new InformationWindow(logPath)) dialog.ShowDialog(this);
         }
 
         private void SaveOptions()
@@ -424,8 +494,9 @@ namespace CfstGui
 
         private void SetBusy(bool busy)
         {
-            sourceBox.Enabled = modeBox.Enabled = customPath.Enabled = browseButton.Enabled = advancedButton.Enabled = !busy;
-            startButton.Enabled = true; startButton.Text = busy ? "停止测速" : "开始测速";
+            sourceBox.Enabled = modeBox.Enabled = customPath.Enabled = inlineText.Enabled = !busy;
+            browseButton.Enabled = advancedButton.Enabled = regionsButton.Enabled = !busy;
+            startButton.Enabled = true; startButton.Text = busy ? "中断并保存" : "开始测速";
             startButton.BackColor = busy ? Theme.Warning : Theme.Accent;
             startButton.FlatAppearance.MouseOverBackColor = busy ? Color.FromArgb(134, 57, 33) : Color.FromArgb(6, 98, 80);
         }
@@ -433,6 +504,7 @@ namespace CfstGui
         private void ResetResults()
         {
             rows = new List<ResultRow>(); resultGrid.RowCount = 0; resultPath = null; openFolder.Visible = false;
+            showAll.Visible = logButton.Enabled = false; logPath = null;
             foreach (DataGridViewColumn column in resultGrid.Columns) column.HeaderCell.SortGlyphDirection = SortOrder.None;
             sortedColumn = -1; resultTitle.Text = "测速结果"; copyButton.Enabled = exportButton.Enabled = false; SetFooter("");
         }
@@ -440,11 +512,17 @@ namespace CfstGui
         private void StopRun()
         {
             if (stopping || activeRunner == null) return;
-            stopping = true; startButton.Enabled = false; statusTitle.Text = "正在停止"; SetDetail("正在结束本次测速…"); activeRunner.Stop();
+            stopping = true; startButton.Enabled = false; statusTitle.Text = "正在中断";
+            SetDetail("正在保存已完成的测速结果…"); activeRunner.Stop();
         }
 
         private void UpdateLiveStatus()
         {
+            if (activeRunner != null && activeRunner.LogPath != null)
+            {
+                logPath = activeRunner.LogPath;
+                logButton.Enabled = true;
+            }
             TimeSpan time = watch.Elapsed;
             elapsed.Text = time.TotalHours >= 1 ? String.Format("{0}:{1:00}:{2:00}", (int)time.TotalHours, time.Minutes, time.Seconds) : String.Format("{0:00}:{1:00}", time.Minutes, time.Seconds);
             RunProgress item;
@@ -459,33 +537,73 @@ namespace CfstGui
             progressBar.Fraction = Math.Max(0, Math.Min(1, fraction)); progressBar.FillColor = color; progressBar.Invalidate();
         }
 
+        private void DisplayRows(int count)
+        {
+            resultGrid.RowCount = count;
+            showAll.Visible = count < rows.Count;
+            resultTitle.Text = "测速结果  ·  " + (count < rows.Count ? count + " / " : "") + rows.Count;
+            if (count > 0)
+            {
+                resultGrid.CurrentCell = resultGrid[0, 0];
+                resultGrid.Rows[0].Selected = true;
+            }
+            copyButton.Enabled = count > 0;
+            exportButton.Enabled = rows.Count > 0;
+            resultGrid.Invalidate();
+        }
+
         private void EndRun(TestRunner runner, RunOutcome outcome)
         {
-            watch.Stop(); uiTimer.Stop(); UpdateLiveStatus(); activeRunner = null; runner.Dispose(); SetBusy(false);
-            if (outcome.Cancelled)
+            watch.Stop();
+            uiTimer.Stop();
+            UpdateLiveStatus();
+            activeRunner = null;
+            runner.Dispose();
+            SetBusy(false);
+            rows = outcome.Rows;
+            resultPath = outcome.CsvPath;
+            openFolder.Visible = !String.IsNullOrEmpty(resultPath);
+            if (openFolder.Visible) tips.SetToolTip(openFolder, resultPath);
+            int display = options.LimitDisplay ? Math.Min(options.DisplayCount, rows.Count) : rows.Count;
+            resultGrid.EmptyMessage = rows.Count == 0 ? "本次测速没有符合条件的 IP" : "已按设置隐藏结果，可点击“显示全部”查看。";
+            if (!String.IsNullOrEmpty(outcome.Error))
             {
-                statusTitle.Text = "已停止"; statusTitle.ForeColor = Theme.Muted; SetDetail("本次测速已取消，可以重新开始。");
-                resultGrid.EmptyMessage = "本次测速已停止"; SetFraction(0, Theme.Muted);
+                statusTitle.Text = "测速失败";
+                statusTitle.ForeColor = Theme.Warning;
+                SetDetail(outcome.Error);
+                resultGrid.EmptyMessage = "本次测速未完成";
+                SetFraction(0, Theme.Warning);
             }
-            else if (!String.IsNullOrEmpty(outcome.Error))
+            else if (outcome.Cancelled)
             {
-                statusTitle.Text = "测速失败"; statusTitle.ForeColor = Theme.Warning; SetDetail(outcome.Error);
-                resultGrid.EmptyMessage = "本次测速未完成"; SetFraction(0, Theme.Warning);
+                statusTitle.Text = "已中断";
+                statusTitle.ForeColor = Theme.Warning;
+                int downloads = 0;
+                foreach (ResultRow row in rows)
+                    if (row.Speed.HasValue) downloads++;
+                string summary = String.Format("已保存 {0} 个 IP 的延迟结果。", rows.Count);
+                if (!options.LatencyOnly) summary += String.Format("其中 {0} 个已测得下载速度。", downloads);
+                SetDetail(rows.Count == 0 ? "中断时还没有符合条件的完整结果。" : summary);
+                SetFraction(progressBar.Fraction, Theme.Warning);
             }
             else
             {
-                rows = outcome.Rows ?? new List<ResultRow>(); resultGrid.RowCount = rows.Count;
-                bool any = rows.Count != 0;
-                resultTitle.Text = "测速结果  ·  " + rows.Count;
-                statusTitle.Text = any ? "测速完成" : "未找到符合条件的 IP"; statusTitle.ForeColor = any ? Theme.Accent : Theme.Ink;
-                SetDetail(any ? String.Format("已完成本次测速，共 {0} 个 IP。", rows.Count) : "可以检查网络连接，或在高级设置中放宽筛选条件。");
-                SetFraction(1, Theme.Accent); resultGrid.EmptyMessage = "本次测速没有符合条件的 IP";
-                if (any) { resultGrid.CurrentCell = resultGrid[0, 0]; resultGrid.Rows[0].Selected = true; }
-                copyButton.Enabled = exportButton.Enabled = any;
-                if (!String.IsNullOrEmpty(outcome.CsvPath) && File.Exists(outcome.CsvPath)) { resultPath = outcome.CsvPath; openFolder.Visible = true; }
-                if (any) SetFooter("点击列标题排序，双击行复制 IP。");
+                statusTitle.Text = rows.Count > 0 ? "测速完成" : "未找到符合条件的 IP";
+                statusTitle.ForeColor = rows.Count > 0 ? Theme.Accent : Theme.Ink;
+                SetDetail(rows.Count > 0 ? String.Format("共 {0} 个 IP。{1}", rows.Count,
+                    openFolder.Visible ? "已保存本次结果。" : "本次未开启自动保存，可手动导出 CSV。") :
+                    "请检查网络、地区码、HTTP 状态码或筛选条件。");
+                SetFraction(1, Theme.Accent);
             }
-            resultGrid.Invalidate();
+            DisplayRows(display);
+            if (!String.IsNullOrEmpty(outcome.Notice)) SetFooter(outcome.Notice);
+            else if (rows.Count > 0)
+                SetFooter(display < rows.Count ? "导出 CSV 包含本次全部结果。" : "点击列标题排序，双击行复制 IP。");
+            if (closeAfterSave)
+            {
+                closeAfterSave = false;
+                if (String.IsNullOrEmpty(outcome.Error)) Close();
+            }
         }
 
         private void SortRows(int column)
@@ -499,13 +617,20 @@ namespace CfstGui
                 int order;
                 switch (column) { case 0: order = StringComparer.OrdinalIgnoreCase.Compare(first.IP, second.IP); break;
                     case 1: order = first.Latency.CompareTo(second.Latency); break; case 2: order = first.LossPercent.CompareTo(second.LossPercent); break;
-                    case 3: order = Nullable.Compare(first.Speed, second.Speed); break; default: order = StringComparer.OrdinalIgnoreCase.Compare(first.Region, second.Region); break; }
+                    case 3: order = Nullable.Compare(first.Speed, second.Speed); break;
+                    case 5: order = first.Sent.CompareTo(second.Sent); break;
+                    case 6: order = first.Received.CompareTo(second.Received); break;
+                    default: order = StringComparer.OrdinalIgnoreCase.Compare(first.Region, second.Region); break; }
                 if (order == 0) return StringComparer.OrdinalIgnoreCase.Compare(first.IP, second.IP);
                 return sortedAscending ? order : -order;
             });
             resultGrid.Columns[column].HeaderCell.SortGlyphDirection = sortedAscending ? SortOrder.Ascending : SortOrder.Descending;
             resultGrid.Invalidate();
-            if (selected != null) { int index = rows.IndexOf(selected); if (index >= 0) resultGrid.CurrentCell = resultGrid[0, index]; }
+            if (selected != null)
+            {
+                int index = rows.IndexOf(selected);
+                resultGrid.CurrentCell = resultGrid[0, index >= 0 && index < resultGrid.RowCount ? index : 0];
+            }
         }
 
         private ResultRow SelectedResult()
@@ -555,6 +680,13 @@ namespace CfstGui
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
             base.OnFormClosing(e); if (e.Cancel) return;
+            if (activeRunner != null && e.CloseReason == CloseReason.UserClosing)
+            {
+                e.Cancel = true;
+                closeAfterSave = true;
+                StopRun();
+                return;
+            }
             closing = true; uiTimer.Stop(); ReadControls(); SaveOptions();
             if (activeRunner != null) { activeRunner.Dispose(); activeRunner = null; }
         }
