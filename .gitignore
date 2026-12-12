@@ -1,0 +1,9 @@
+/.build/
+/.qa/
+/results/
+/cfst-gui.settings.xml
+/*.exe
+/*.zip
+/*.sha256
+*.tmp
+*.partial
